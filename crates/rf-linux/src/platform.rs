@@ -3961,6 +3961,9 @@ pub mod handover {
         /// (the return is whether a quit was held back for this request: never here, `Gate::try_leave` holds none back)
         pub fn done(mut self) -> bool { self.answer("ok\n"); false }
         pub fn refuse(mut self) -> bool { trace("first: request refused, the second launch shows it itself"); self.answer("no\n"); false }
+        /// Leaves the second launch waiting until this process has ended: the kernel closes the connection then, which reads as a "no",
+        /// and its next try finds nobody and becomes the first (issue 7293).
+        pub fn until_the_end(self) { std::mem::forget(self); }
     }
     impl Drop for Ack {
         fn drop(&mut self) { let _ = self.answer("ok\n"); }
@@ -3996,6 +3999,17 @@ pub mod handover {
         let mut reply = String::new();
         BufReader::new(&s).read_line(&mut reply).ok()?;
         Some(reply.trim() == "ok")
+    }
+
+    /// Whether an upgrade put another file in place of the program this process runs. A package replaces the file and leaves the process
+    /// alone, so the old version went on in the background and took every launch of the new one (issue 7293).
+    pub fn program_replaced() -> bool { std::env::current_exe().is_ok_and(|exe| replaced(&exe)) }
+    /// `exe` as /proc/self/exe names it: with " (deleted)" once its file is gone. Without a new file there (an uninstall) there is no
+    /// newer version to leave to.
+    fn replaced(exe: &std::path::Path) -> bool {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") else { return false };
+        PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())).is_file()
     }
 
     /// Brings the running window forward: Wayland gives no program that right, Hyprland's own command does.
@@ -4056,6 +4070,19 @@ pub mod handover {
             assert!(matches!(send(&app, "/tmp/some folder", &lim), Some(true)));
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "/tmp/some folder");
             let _ = std::fs::remove_file(socket_path(&app));
+        }
+
+        #[test]
+        fn a_replaced_program_is_noticed() {
+            let dir = std::env::temp_dir().join(format!("rf-test-replaced-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // (what /proc/self/exe says before and after the file is replaced)
+            let (exe, gone) = (dir.join("rustyfiles"), dir.join("rustyfiles (deleted)"));
+            assert!(!replaced(&gone), "uninstalled: nothing newer to leave to");
+            std::fs::write(&exe, "new").unwrap();
+            assert!(!replaced(&exe), "the same file is still there");
+            assert!(replaced(&gone));
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
